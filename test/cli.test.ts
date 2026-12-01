@@ -846,6 +846,82 @@ describe("transport failures", () => {
       await closeServer(server);
     }
   });
+
+  test("a POST 201 whose body is cut off is not success and is not replayable", async () => {
+    let method = "";
+    const server = await listen((socket) => {
+      let sent = false;
+      socket.on("error", () => undefined);
+      socket.on("data", (chunk: Buffer) => {
+        if (!method) method = chunk.toString("utf8").split(" ")[0] ?? "";
+        if (sent) return;
+        sent = true;
+        socket.write("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"message\":\"no");
+        setTimeout(() => socket.end(), 0);
+      });
+    });
+    try {
+      await withBase(`http://127.0.0.1:${portOf(server)}`, async () => {
+        const envelope = await execute(["admin", "api-key", "create", "--body", "{\"name\":\"probe\"}"]);
+        expect(method).toBe("POST");
+        expect(envelope.ok).toBe(false);
+        expect(envelope.status).toBeUndefined();
+        expect(envelope.error).toMatchObject({
+          code: "TRANSPORT",
+          message: "An HTTP response was received before a later failure. The final result is not confirmed; do not replay the original request.",
+          retryable: false,
+        });
+        expect(JSON.stringify(envelope)).not.toContain("No HTTP response was received.");
+        expect(JSON.stringify(envelope)).not.toContain("outcome may be unknown");
+        expect(JSON.stringify(envelope)).not.toMatch(/credential/i);
+      });
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  test("a POST 303 followed by a short 200 body is not success and is not replayable", async () => {
+    let landMethod = "";
+    const target = await listen((socket) => {
+      let sent = false;
+      socket.on("error", () => undefined);
+      socket.on("data", (chunk: Buffer) => {
+        if (!landMethod) landMethod = chunk.toString("utf8").split(" ")[0] ?? "";
+        if (sent) return;
+        sent = true;
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"message\":\"no");
+        setTimeout(() => socket.end(), 0);
+      });
+    });
+    let redirectMethod = "";
+    const redirector = await listen((socket) => {
+      void readHttpRequest(socket).then((request) => {
+        redirectMethod = request.method;
+        socket.write(`HTTP/1.1 303 See Other\r\nLocation: http://127.0.0.1:${portOf(target)}/land\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+        socket.end();
+      }).catch(() => socket.destroy());
+    });
+    try {
+      await withBase(`http://127.0.0.1:${portOf(redirector)}`, async () => {
+        const envelope = await execute(["admin", "api-key", "create", "--body", "{\"name\":\"probe\"}"]);
+        expect(redirectMethod).toBe("POST");
+        expect(landMethod).toBe("GET");
+        expect(envelope.ok).toBe(false);
+        expect(envelope.status).toBeUndefined();
+        expect(envelope.error).toMatchObject({
+          code: "TRANSPORT",
+          message: "An HTTP response was received before a later failure. The final result is not confirmed; do not replay the original request.",
+          retryable: false,
+        });
+        expect(JSON.stringify(envelope)).not.toContain("No HTTP response was received.");
+        expect(JSON.stringify(envelope)).not.toContain("outcome may be unknown");
+        expect(JSON.stringify(envelope)).not.toMatch(/credential/i);
+      });
+    } finally {
+      await closeServer(redirector);
+      await closeServer(target);
+    }
+  });
 });
 
 describe("url", () => {
