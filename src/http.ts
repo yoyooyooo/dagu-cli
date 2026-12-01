@@ -28,6 +28,13 @@ const UNCERTAIN_TRANSPORT = new Set([
   "UNKNOWN",
 ]);
 
+/** Bun 1.3 fetch uses Zig error names. Keep the public class on the POSIX token. */
+const TRANSPORT_ALIAS: Readonly<Record<string, string>> = {
+  ConnectionRefused: "ECONNREFUSED",
+};
+
+const canonicalTransport = (code: string): string => TRANSPORT_ALIAS[code] ?? code;
+
 const transportToken = (cause: unknown): string => {
   const direct = readTransportToken(cause);
   if (direct) return direct;
@@ -40,8 +47,9 @@ const transportToken = (cause: unknown): string => {
 
 const readTransportToken = (cause: unknown): string | undefined => {
   if (typeof cause !== "object" || cause === null) return undefined;
-  if ("code" in cause && typeof cause.code === "string" && (UNREACHABLE_TRANSPORT.has(cause.code) || UNCERTAIN_TRANSPORT.has(cause.code))) {
-    return cause.code;
+  if ("code" in cause && typeof cause.code === "string") {
+    const code = canonicalTransport(cause.code);
+    if (UNREACHABLE_TRANSPORT.has(code) || UNCERTAIN_TRANSPORT.has(code)) return code;
   }
   if ("name" in cause && cause.name === "TimeoutError") return "TIMEOUT";
   if ("name" in cause && cause.name === "AbortError") return "ABORT";
