@@ -48,10 +48,25 @@ const readTransportToken = (cause: unknown): string | undefined => {
   return undefined;
 };
 
+const responseAlreadySeen = (cause: unknown): boolean =>
+  typeof cause === "object" && cause !== null && "sawHttpResponse" in cause && cause.sawHttpResponse === true;
+
+/** A later hop failed after at least one HTTP response, such as a redirect, was received. */
+const laterHopFailure = (cause: unknown): Error =>
+  Object.assign(new Error("A later request failed after an HTTP response."), { sawHttpResponse: true, cause });
+
 /** Classify a fetch failure without echoing the raw exception or mentioning credentials. */
 export const transportFailure = (cause: unknown): CliError => {
   if (cause instanceof CliError) return cause;
   const transport = transportToken(cause);
+  if (responseAlreadySeen(cause)) {
+    return new CliError({
+      code: "TRANSPORT",
+      message: "An HTTP response was received before a later failure. The final result is not confirmed; do not replay the original request.",
+      retryable: false,
+      transport,
+    });
+  }
   const unreachable = UNREACHABLE_TRANSPORT.has(transport);
   return new CliError({
     code: "TRANSPORT",
@@ -73,6 +88,71 @@ export type CallInput = {
   readonly bodyKind: "json" | "form" | "bytes" | "none";
   readonly headers: Readonly<Record<string, string>>;
   readonly timeoutMs: number;
+};
+
+const REDIRECT_LIMIT = 20;
+
+const isRedirectStatus = (status: number): boolean => status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+
+const deleteHeader = (headers: Record<string, string>, name: string): void => {
+  for (const key of Object.keys(headers)) if (key.toLowerCase() === name) delete headers[key];
+};
+
+/** Match fetch: 303 becomes GET, and 301/302 rewrite only POST. */
+const rewrittenMethod = (status: number, method: string): string => {
+  if (status === 303 && method !== "GET" && method !== "HEAD") return "GET";
+  if ((status === 301 || status === 302) && method === "POST") return "GET";
+  return method;
+};
+
+const stripCrossOriginHeaders = (headers: Record<string, string>): void => {
+  deleteHeader(headers, "authorization");
+  deleteHeader(headers, "proxy-authorization");
+  deleteHeader(headers, "cookie");
+};
+
+/**
+ * Follow redirects in-process. Default fetch following hides the first response, so a refused
+ * redirect target looks like the original request never received an HTTP response.
+ */
+const fetchFollowing = async (
+  url: string,
+  init: { readonly method: string; readonly headers: Record<string, string>; readonly body?: BodyInit; readonly signal: AbortSignal },
+): Promise<Response> => {
+  let current = url;
+  let method = init.method;
+  const headers = { ...init.headers };
+  let body = init.body;
+  let redirects = 0;
+  for (;;) {
+    let response: Response;
+    try {
+      response = await fetch(current, { method, headers, body, redirect: "manual", signal: init.signal });
+    } catch (cause) {
+      if (redirects > 0) throw laterHopFailure(cause);
+      throw cause;
+    }
+    const location = response.headers.get("location");
+    if (!isRedirectStatus(response.status) || !location) return response;
+    if (redirects >= REDIRECT_LIMIT) throw laterHopFailure(new Error("The response redirected too many times."));
+    let next: string;
+    try {
+      next = new URL(location, current).toString();
+    } catch (cause) {
+      throw laterHopFailure(cause);
+    }
+    await response.body?.cancel().catch(() => undefined);
+    if (new URL(current).origin !== new URL(next).origin) stripCrossOriginHeaders(headers);
+    const rewritten = rewrittenMethod(response.status, method);
+    if (rewritten !== method) {
+      method = rewritten;
+      body = undefined;
+      deleteHeader(headers, "content-type");
+      deleteHeader(headers, "content-length");
+    }
+    current = next;
+    redirects += 1;
+  }
 };
 
 const encode = (value: unknown): string => {
@@ -128,13 +208,20 @@ export const callOperation = (input: CallInput): Effect.Effect<{ readonly status
       const headers: Record<string, string> = { accept: "application/json", ...input.headers };
       if (input.apiKey && !headers.authorization && !headers.Authorization) headers.authorization = `Bearer ${input.apiKey}`;
       if (encoded) headers["content-type"] = encoded.contentType;
-      const response = await fetch(url, {
+      const response = await fetchFollowing(url, {
         method: input.operation.method,
         headers,
         body: encoded?.body,
         signal: AbortSignal.any([signal, AbortSignal.timeout(input.timeoutMs)]),
       });
-      const text = await response.text();
+      let text: string;
+      try {
+        text = await response.text();
+      } catch (cause) {
+        // A definite HTTP error status is already known; a later body failure must not replace it.
+        if (response.status >= 400) return { status: response.status, body: null };
+        throw cause;
+      }
       let body: unknown = text;
       if (text) {
         try {

@@ -4,7 +4,7 @@ This project uses semantic versioning. Before 1.0.0, minor versions may change c
 
 ## Unreleased
 
-- Fetch failures stay `error.code=TRANSPORT` and no longer use one connectivity-and-credentials sentence. `error.transport` is a stable class: connect, DNS, and route failures (`ECONNREFUSED`, `ENETUNREACH`, `EHOSTUNREACH`, `ETIMEDOUT`, `ENOTFOUND`, and the other listed connect tokens) say the target is unreachable and that no HTTP response was received. Timeouts after the request may have been sent, aborts, resets, and unclassified fetch failures say the outcome may be unknown. Raw exception text is still not copied. This is not a release.
+- Fetch failures stay `error.code=TRANSPORT` and no longer use one connectivity-and-credentials sentence. `error.transport` is a stable class. A first-hop connect, DNS, or route failure (`ECONNREFUSED`, `ENETUNREACH`, `EHOSTUNREACH`, `ETIMEDOUT`, `ENOTFOUND`, and the other listed connect tokens) says the target is unreachable and that no HTTP response was received, and is retryable. A failure after an HTTP response was already seen, including a followed redirect whose next hop fails, does not say that and is not retryable: the original request must not be replayed. Timeouts, aborts, resets, and unclassified failures before any HTTP response say the outcome may be unknown. A known HTTP status of 400 or above stays `HTTP_<status>` even when reading the body later fails. Raw exception text is still not copied. This is not a release.
 
 ## 0.3.0 (prepared; not yet published)
 

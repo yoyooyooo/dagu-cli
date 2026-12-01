@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { chmod, mkdtemp, symlink, writeFile } from "node:fs/promises";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
@@ -590,23 +591,72 @@ describe("dag params", () => {
 });
 
 describe("transport failures", () => {
-  const withFetch = async (impl: unknown, assert: () => Promise<void>) => {
-    const original = globalThis.fetch;
+  const withBase = async (baseUrl: string, assert: () => Promise<void>) => {
     const previousKey = process.env.DAGU_API_KEY;
     const previousUrl = process.env.DAGU_BASE_URL;
     process.env.DAGU_API_KEY = "test-key";
-    process.env.DAGU_BASE_URL = "http://127.0.0.1:9";
-    globalThis.fetch = impl as typeof fetch;
+    process.env.DAGU_BASE_URL = baseUrl;
     try {
       await assert();
     } finally {
-      globalThis.fetch = original;
       if (previousKey === undefined) delete process.env.DAGU_API_KEY;
       else process.env.DAGU_API_KEY = previousKey;
       if (previousUrl === undefined) delete process.env.DAGU_BASE_URL;
       else process.env.DAGU_BASE_URL = previousUrl;
     }
   };
+
+  const withFetch = async (impl: unknown, assert: () => Promise<void>) => {
+    const original = globalThis.fetch;
+    globalThis.fetch = impl as typeof fetch;
+    try {
+      await withBase("http://127.0.0.1:9", assert);
+    } finally {
+      globalThis.fetch = original;
+    }
+  };
+
+  const listen = (handler: (socket: net.Socket) => void) => new Promise<net.Server>((resolve) => {
+    const server = net.createServer(handler);
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+
+  const portOf = (server: net.Server): number => {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("expected a TCP port");
+    return address.port;
+  };
+
+  const closeServer = (server: net.Server) => new Promise<void>((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  });
+
+  const closedPort = async (): Promise<number> => {
+    const server = await listen(() => undefined);
+    const port = portOf(server);
+    await closeServer(server);
+    return port;
+  };
+
+  const readHttpRequest = (socket: net.Socket): Promise<{ method: string; head: string; body: string }> => new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    const onError = (error: Error) => reject(error);
+    const onData = (chunk: Buffer) => {
+      chunks.push(chunk);
+      const raw = Buffer.concat(chunks);
+      const separator = raw.indexOf("\r\n\r\n");
+      if (separator < 0) return;
+      const head = raw.subarray(0, separator).toString("utf8");
+      const length = Number(head.match(/content-length:\s*(\d+)/i)?.[1] ?? "0");
+      const body = raw.subarray(separator + 4);
+      if (body.length < length) return;
+      socket.off("data", onData);
+      socket.off("error", onError);
+      resolve({ method: head.split(" ")[0] ?? "", head, body: body.subarray(0, length).toString("utf8") });
+    };
+    socket.on("data", onData);
+    socket.on("error", onError);
+  });
 
   test("connect refusal names the target unreachable and does not mention credentials", async () => {
     await withFetch(async () => {
@@ -666,6 +716,118 @@ describe("transport failures", () => {
         retryable: false,
       });
     });
+  });
+
+  test("a first connection refusal stays unreachable and does not mention credentials", async () => {
+    const port = await closedPort();
+    await withBase(`http://127.0.0.1:${port}`, async () => {
+      const envelope = await execute(["run", "list"]);
+      expect(envelope.status).toBeUndefined();
+      expect(envelope.error).toEqual({
+        code: "TRANSPORT",
+        message: "Target is unreachable (ECONNREFUSED). No HTTP response was received.",
+        retryable: true,
+        transport: "ECONNREFUSED",
+      });
+      expect(JSON.stringify(envelope)).not.toMatch(/credential/i);
+    });
+  });
+
+  test("a POST accepted with 303 is not replayable when the redirect port refuses", async () => {
+    const refused = await closedPort();
+    let method = "";
+    let body = "";
+    const redirector = await listen((socket) => {
+      void readHttpRequest(socket).then((request) => {
+        method = request.method;
+        body = request.body;
+        socket.write(`HTTP/1.1 303 See Other\r\nLocation: http://127.0.0.1:${refused}/next\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok`);
+        socket.end();
+      }).catch(() => socket.destroy());
+    });
+    try {
+      await withBase(`http://127.0.0.1:${portOf(redirector)}`, async () => {
+        const envelope = await execute(["admin", "api-key", "create", "--body", "{\"name\":\"probe\"}"]);
+        expect(method).toBe("POST");
+        expect(body).toContain("probe");
+        expect(envelope.ok).toBe(false);
+        expect(envelope.status).toBeUndefined();
+        expect(envelope.error).toEqual({
+          code: "TRANSPORT",
+          message: "An HTTP response was received before a later failure. The final result is not confirmed; do not replay the original request.",
+          retryable: false,
+          transport: "ECONNREFUSED",
+        });
+        expect(JSON.stringify(envelope)).not.toContain("No HTTP response was received.");
+        expect(JSON.stringify(envelope)).not.toMatch(/credential/i);
+      });
+    } finally {
+      await closeServer(redirector);
+    }
+  });
+
+  test("a followed 303 POST continues as GET without the API key", async () => {
+    let landMethod = "";
+    let landHead = "";
+    let landBody = "";
+    const target = await listen((socket) => {
+      void readHttpRequest(socket).then((request) => {
+        landMethod = request.method;
+        landHead = request.head;
+        landBody = request.body;
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        socket.end();
+      }).catch(() => socket.destroy());
+    });
+    const redirector = await listen((socket) => {
+      void readHttpRequest(socket).then(() => {
+        socket.write(`HTTP/1.1 303 See Other\r\nLocation: http://127.0.0.1:${portOf(target)}/land\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+        socket.end();
+      }).catch(() => socket.destroy());
+    });
+    try {
+      await withBase(`http://127.0.0.1:${portOf(redirector)}`, async () => {
+        const envelope = await execute(["admin", "api-key", "create", "--body", "{\"name\":\"probe\"}"]);
+        expect(envelope.ok).toBe(true);
+        expect(envelope.status).toBe(200);
+        expect(landMethod).toBe("GET");
+        expect(landHead.toLowerCase()).not.toContain("authorization");
+        expect(landHead).not.toContain("test-key");
+        expect(landBody).not.toContain("probe");
+      });
+    } finally {
+      await closeServer(redirector);
+      await closeServer(target);
+    }
+  });
+
+  test("a 401 whose body is cut off stays HTTP_401", async () => {
+    const server = await listen((socket) => {
+      let sent = false;
+      socket.on("data", () => {
+        if (sent) return;
+        sent = true;
+        socket.write("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n");
+        socket.write('{"message":"no');
+        socket.destroy();
+      });
+    });
+    try {
+      await withBase(`http://127.0.0.1:${portOf(server)}`, async () => {
+        const envelope = await execute(["run", "list"]);
+        expect(envelope.status).toBe(401);
+        expect(envelope.error).toEqual({
+          code: "HTTP_401",
+          message: "Dagu returned HTTP 401.",
+          retryable: false,
+        });
+        expect(envelope.error?.transport).toBeUndefined();
+        expect(JSON.stringify(envelope)).not.toContain("No HTTP response was received.");
+        expect(JSON.stringify(envelope)).not.toContain("TRANSPORT");
+      });
+    } finally {
+      await closeServer(server);
+    }
   });
 });
 
