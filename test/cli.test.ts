@@ -589,6 +589,86 @@ describe("dag params", () => {
   });
 });
 
+describe("transport failures", () => {
+  const withFetch = async (impl: unknown, assert: () => Promise<void>) => {
+    const original = globalThis.fetch;
+    const previousKey = process.env.DAGU_API_KEY;
+    const previousUrl = process.env.DAGU_BASE_URL;
+    process.env.DAGU_API_KEY = "test-key";
+    process.env.DAGU_BASE_URL = "http://127.0.0.1:9";
+    globalThis.fetch = impl as typeof fetch;
+    try {
+      await assert();
+    } finally {
+      globalThis.fetch = original;
+      if (previousKey === undefined) delete process.env.DAGU_API_KEY;
+      else process.env.DAGU_API_KEY = previousKey;
+      if (previousUrl === undefined) delete process.env.DAGU_BASE_URL;
+      else process.env.DAGU_BASE_URL = previousUrl;
+    }
+  };
+
+  test("connect refusal names the target unreachable and does not mention credentials", async () => {
+    await withFetch(async () => {
+      throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1"), { code: "ECONNREFUSED" });
+    }, async () => {
+      const envelope = await execute(["run", "list"]);
+      expect(envelope.ok).toBe(false);
+      expect(envelope.status).toBeUndefined();
+      expect(envelope.error).toEqual({
+        code: "TRANSPORT",
+        message: "Target is unreachable (ECONNREFUSED). No HTTP response was received.",
+        retryable: true,
+        transport: "ECONNREFUSED",
+      });
+      expect(JSON.stringify(envelope)).not.toMatch(/credential/i);
+      expect(JSON.stringify(envelope)).not.toContain("127.0.0.1");
+    });
+  });
+
+  test("an abort timeout stays uncertain even though no HTTP status arrived", async () => {
+    await withFetch(async () => {
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    }, async () => {
+      const envelope = await execute(["run", "list"]);
+      expect(envelope.error).toEqual({
+        code: "TRANSPORT",
+        message: "Request failed before a confirmed HTTP result. The outcome may be unknown.",
+        retryable: true,
+        transport: "TIMEOUT",
+      });
+      expect(JSON.stringify(envelope)).not.toMatch(/credential/i);
+    });
+  });
+
+  test("an unclassified fetch failure does not echo the exception", async () => {
+    await withFetch(async () => {
+      throw new Error("socket blew up secret-token");
+    }, async () => {
+      const envelope = await execute(["run", "list"]);
+      expect(envelope.error).toEqual({
+        code: "TRANSPORT",
+        message: "Request failed before a confirmed HTTP result. The outcome may be unknown.",
+        retryable: true,
+        transport: "UNKNOWN",
+      });
+      expect(JSON.stringify(envelope)).not.toContain("secret-token");
+    });
+  });
+
+  test("HTTP 401 stays an auth rejection without a transport class", async () => {
+    await withFetch(async () => new Response(JSON.stringify({ message: "nope" }), { status: 401 }), async () => {
+      const envelope = await execute(["run", "list"]);
+      expect(envelope.status).toBe(401);
+      expect(envelope.error).toEqual({
+        code: "HTTP_401",
+        message: "Dagu returned HTTP 401.",
+        retryable: false,
+      });
+    });
+  });
+});
+
 describe("url", () => {
   test("joins the API root and encodes path values", () => {
     expect(apiRoot("https://dagu.example")).toBe("https://dagu.example/api/v1");

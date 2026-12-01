@@ -5,6 +5,8 @@ export class CliError extends Data.TaggedError("CliError")<{
   readonly message: string;
   readonly retryable: boolean;
   readonly status?: number;
+  /** Stable fetch failure class. Absent for usage, config, and HTTP responses. */
+  readonly transport?: string;
 }> {}
 
 export const usage = (message: string): CliError =>
