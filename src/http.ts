@@ -3,6 +3,66 @@ import { apiRoot } from "./config.ts";
 import { CliError } from "./errors.ts";
 import type { Operation } from "./openapi.ts";
 
+const UNREACHABLE_TRANSPORT = new Set([
+  "ECONNREFUSED",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_NONAME",
+  "ENETDOWN",
+  "EHOSTDOWN",
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+const UNCERTAIN_TRANSPORT = new Set([
+  "TIMEOUT",
+  "ABORT",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EPIPE",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UNKNOWN",
+]);
+
+const transportToken = (cause: unknown): string => {
+  const direct = readTransportToken(cause);
+  if (direct) return direct;
+  if (typeof cause === "object" && cause !== null && "cause" in cause) {
+    const nested = readTransportToken(cause.cause);
+    if (nested) return nested;
+  }
+  return "UNKNOWN";
+};
+
+const readTransportToken = (cause: unknown): string | undefined => {
+  if (typeof cause !== "object" || cause === null) return undefined;
+  if ("code" in cause && typeof cause.code === "string" && (UNREACHABLE_TRANSPORT.has(cause.code) || UNCERTAIN_TRANSPORT.has(cause.code))) {
+    return cause.code;
+  }
+  if ("name" in cause && cause.name === "TimeoutError") return "TIMEOUT";
+  if ("name" in cause && cause.name === "AbortError") return "ABORT";
+  return undefined;
+};
+
+/** Classify a fetch failure without echoing the raw exception or mentioning credentials. */
+export const transportFailure = (cause: unknown): CliError => {
+  if (cause instanceof CliError) return cause;
+  const transport = transportToken(cause);
+  const unreachable = UNREACHABLE_TRANSPORT.has(transport);
+  return new CliError({
+    code: "TRANSPORT",
+    message: unreachable
+      ? `Target is unreachable (${transport}). No HTTP response was received.`
+      : "Request failed before a confirmed HTTP result. The outcome may be unknown.",
+    retryable: true,
+    transport,
+  });
+};
+
 export type CallInput = {
   readonly baseUrl: string;
   readonly apiKey?: string;
@@ -95,10 +155,5 @@ export const callOperation = (input: CallInput): Effect.Effect<{ readonly status
       };
       return { status: response.status, body: redact(body) };
     },
-    catch: (cause) =>
-      new CliError({
-        code: cause instanceof CliError ? cause.code : "TRANSPORT",
-        message: cause instanceof CliError ? cause.message : "Request failed. Check server connectivity and credentials.",
-        retryable: !(cause instanceof CliError),
-      }),
+    catch: (cause) => transportFailure(cause),
   });

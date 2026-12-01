@@ -46,7 +46,7 @@ export type Envelope = {
   readonly command: string;
   readonly status?: number;
   readonly result?: unknown;
-  readonly error?: { readonly code: string; readonly message: string; readonly retryable: boolean };
+  readonly error?: { readonly code: string; readonly message: string; readonly retryable: boolean; readonly transport?: string };
 };
 
 type Invocation = {
@@ -617,5 +617,10 @@ export const toEnvelope = (error: CliError, command = "dagu-cli"): Envelope => (
   ok: false,
   command,
   ...(error.status ? { status: error.status } : {}),
-  error: { code: error.code, message: error.message, retryable: error.retryable },
+  error: {
+    code: error.code,
+    message: error.message,
+    retryable: error.retryable,
+    ...(error.transport ? { transport: error.transport } : {}),
+  },
 });

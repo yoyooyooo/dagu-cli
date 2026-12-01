@@ -4,6 +4,8 @@ This project uses semantic versioning. Before 1.0.0, minor versions may change c
 
 ## Unreleased
 
+- Fetch failures stay `error.code=TRANSPORT` and no longer use one connectivity-and-credentials sentence. `error.transport` is a stable class: connect, DNS, and route failures (`ECONNREFUSED`, `ENETUNREACH`, `EHOSTUNREACH`, `ETIMEDOUT`, `ENOTFOUND`, and the other listed connect tokens) say the target is unreachable and that no HTTP response was received. Timeouts after the request may have been sent, aborts, resets, and unclassified fetch failures say the outcome may be unknown. Raw exception text is still not copied. This is not a release.
+
 ## 0.3.0 (prepared; not yet published)
 
 - C3: add the supported Bun/TypeScript ESM `dagu-cli/contexts` package export: `readContexts`, `readContext`, `selectContexts`, `labelPairs`, `contextsPath`, Promise-based `executeContexts`, `CliError` and public result/options types. Explicit config files avoid process-global mutation; packaged consumer import is regression-tested. This version is prepared for a future exact V_ctx release, not published by this change.

@@ -68,7 +68,16 @@ export const execContexts = (
     });
     return task.pipe(
       Effect.timeoutOrElse({ duration: timeoutMs, orElse: () => Effect.fail(new CliError({ code: "TIMEOUT", message: "Context deadline exceeded; remote outcome may be unknown. No retry was attempted.", retryable: false })) }),
-      Effect.catch((error) => Effect.succeed({ ok: false, command: prepared.command, error: { code: error.code, message: error.message, retryable: error.retryable } } as Envelope)),
+      Effect.catch((error) => Effect.succeed({
+        ok: false,
+        command: prepared.command,
+        error: {
+          code: error.code,
+          message: error.message,
+          retryable: error.retryable,
+          ...(error.transport ? { transport: error.transport } : {}),
+        },
+      } as Envelope)),
       Effect.map((response): ContextExecEntry => ({ context: name, outcome: response.ok ? "success" : response.error?.code === "TIMEOUT" ? "timeout" : "failed", response })),
     );
   }, { concurrency });
