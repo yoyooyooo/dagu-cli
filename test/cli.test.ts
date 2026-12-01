@@ -676,6 +676,22 @@ describe("transport failures", () => {
     });
   });
 
+  test("bun ConnectionRefused is the unreachable ECONNREFUSED class", async () => {
+    await withFetch(async () => {
+      throw Object.assign(new Error("Unable to connect. Is the computer able to access the url?"), { code: "ConnectionRefused" });
+    }, async () => {
+      const envelope = await execute(["run", "list"]);
+      expect(envelope.status).toBeUndefined();
+      expect(envelope.error).toEqual({
+        code: "TRANSPORT",
+        message: "Target is unreachable (ECONNREFUSED). No HTTP response was received.",
+        retryable: true,
+        transport: "ECONNREFUSED",
+      });
+      expect(JSON.stringify(envelope)).not.toMatch(/credential/i);
+    });
+  });
+
   test("an abort timeout stays uncertain even though no HTTP status arrived", async () => {
     await withFetch(async () => {
       throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
@@ -804,12 +820,13 @@ describe("transport failures", () => {
   test("a 401 whose body is cut off stays HTTP_401", async () => {
     const server = await listen((socket) => {
       let sent = false;
+      socket.on("error", () => undefined);
       socket.on("data", () => {
         if (sent) return;
         sent = true;
-        socket.write("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n");
-        socket.write('{"message":"no');
-        socket.destroy();
+        // Yield before FIN. An immediate destroy/end can hide the status line from Linux Bun.
+        socket.write("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"message\":\"no");
+        setTimeout(() => socket.end(), 0);
       });
     });
     try {
