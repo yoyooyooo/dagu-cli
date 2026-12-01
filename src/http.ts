@@ -228,7 +228,8 @@ export const callOperation = (input: CallInput): Effect.Effect<{ readonly status
       } catch (cause) {
         // A definite HTTP error status is already known; a later body failure must not replace it.
         if (response.status >= 400) return { status: response.status, body: null };
-        throw cause;
+        // 2xx/3xx was already seen. An incomplete body is not success and must not be replayed.
+        throw laterHopFailure(cause);
       }
       let body: unknown = text;
       if (text) {
