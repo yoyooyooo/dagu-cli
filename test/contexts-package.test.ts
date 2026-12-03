@@ -21,7 +21,8 @@ test("packed dagu-cli/contexts exports work in an isolated consumer, without sou
   // Offline test: only the already-installed dependency is linked, never dagu-cli source.
   await symlink(join(root, "node_modules/effect"), join(modules, "effect"));
   const pkg = JSON.parse(await readFile(join(installed, "package.json"), "utf8"));
-  expect(pkg.version).toBe("0.3.0");
+  const expectedVersion = JSON.parse(await readFile(join(root, "package.json"), "utf8")).version;
+  expect(pkg.version).toBe(expectedVersion);
   expect(pkg.exports["./contexts"].import).toBe("./src/contexts.public.ts");
   await writeFile(join(temp, "consumer.ts"), `
 import { readContext, readContexts, selectContexts, labelPairs, executeContexts, CliError } from "dagu-cli/contexts";
